@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-10
+
+### Fixed
+
+- Leaving a game (End Turn or Exit) now hides the button and the panel. Before,
+  they stayed on the account page with the game list
+  ([Planets-Turn-Checker#2](https://github.com/derblondehans/Planets-Turn-Checker/issues/2)). This applies to all scripts of the
+  shared button bar.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

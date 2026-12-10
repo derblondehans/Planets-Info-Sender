@@ -26,6 +26,10 @@ Each script works on its own: whichever starts first creates the bar, the
 others add their buttons to it. Only one of their panels is open at a time:
 opening one closes the others.
 
+When you leave a game (End Turn or Exit), the buttons and panels are hidden
+(from Minefields 0.8.1, MS calc 0.5.1, Check turn 0.6.1, Turn tasks 0.3.1 and
+Send Info 0.1.1 on).
+
 ## Send
 
 1. Press **Send Info** and open the **Send** tab.
