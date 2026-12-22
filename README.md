@@ -143,17 +143,10 @@ The script uses internal parts of the planets.nu client (`vgap.sendMessage`,
 removes one of them, the panel names what is missing and the script turns
 itself off.
 
-## Not yet tested in a game
+## Tested
 
-The script has so far been tested against a fake client only. Still to check
-in a real game:
-
-- whether the game's player list carries each player's account id, which the
-  script uses to tell who wrote a chat message;
-- whether **Load chat messages** marks conversations as read;
-- how long a message may be (the script splits after 1,500 coded characters);
-- whether the server keeps the coded block unchanged;
-- whether the server keeps the script's private marker note (type -517331).
+Version 0.1.2 was tested in a real game with two players: sending, receiving
+through the game chat and taking the data over.
 
 ## License
 
