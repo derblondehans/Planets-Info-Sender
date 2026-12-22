@@ -53,9 +53,21 @@ What is sent:
 | Minefield | id, owner, center, radius, mines, web or not, turn |
 | Markings | the drawings (points, texts, circles, lines) with their colors and the layer name |
 
-Values the game does not show you are sent as unknown.
+Values the game does not show you are sent as unknown and shown as `?`.
+When the game knows only a planet's total minerals, those are sent as the
+minerals in the ground, as the client shows them.
+
+A planet sending always includes the planet's friendly code, also for your
+own planets. Check the list before you press **Send now**.
 
 ## Receive
+
+Messages arrive in the game chat (the messaging sidebar). The script reads
+the chat messages the game loads anyway: the newest message of each
+conversation, which the game checks every minute, and every conversation you
+open. To read all conversations of the game at once, for example for older
+messages or a sending split into several parts, press **Load chat messages**
+on the **Received** tab. Turn messages of the older kind are read as well.
 
 When a message with data arrives, the button shows how many are still open,
 for example **Send Info (2)**, and the panel opens on the **Received** tab.
@@ -69,19 +81,27 @@ What happens on **Accept**:
 
 - **Planet and starbase data** is written at the start of the planet's note,
   with a heading such as `[Planet info T42 from Feds (alice)]`. Your own text
-  stays below it.
+  stays below it. Data that is already in the note is not added again, also
+  when you accept it a second time on another computer. Data for a planet
+  whose position does not match your game is refused.
+- **Planets you do not know yet** (in games where not every player sees every
+  planet) are taken over too: the data goes into the planet's note, which the
+  game shows once the planet becomes known, and the planet becomes a map
+  marker right away.
 - **Markings** are added to a drawing tool layer named
   `Info: <layer> (<sender>)`. A drawing that is already there is not added
   twice.
 - **Ships and minefields** become the script's own map markers: a ship as a
   diamond with `#id hull T<turn>` and a dashed line for one turn of its
-  course, a minefield as a dashed circle with `MF #id T<turn>`. Newer data for
-  the same ship or minefield replaces the older marker.
+  course, a minefield as a dashed circle with `MF #id T<turn>`, a planet you
+  do not know yet as a small dotted circle with `P<id> name T<turn>` (its
+  starbase as a square around it). Newer data for the same object replaces
+  the older marker.
 
 ### Markers
 
-The **Markers** tab lists the markers. Ship and minefield markers can be shown
-or hidden separately, and deleted one by one or all at once. The markers are
+The **Markers** tab lists the markers. Ship, minefield and planet markers can
+be shown or hidden separately, and deleted one by one or all at once. The markers are
 kept in a private note of the game, so they follow you to every computer you
 play on. They are saved with your turn.
 
@@ -105,8 +125,14 @@ The userscript planets.nu Info Sender is needed to take this data over automatic
   wrong checksum are ignored.
 
 Received data is only read, never run. Every value is checked and limited,
-and texts are stripped of `<` and `>` before they reach notes or drawings.
-Your own sent messages and data from other games are left out.
+and texts are stripped of `<`, `>` and `&` before they reach notes or
+drawings.
+
+The sender shown is the player the game's server names for the message (the
+account that wrote the chat message), not what the coded data claims. A sending whose coded sender differs from the
+message's sender is dropped, and the parts of a long sending are only put
+together from messages of the same player. Your own sent messages and data
+from other games are left out.
 
 ## Client changes
 
@@ -119,10 +145,12 @@ itself off.
 
 ## Not yet tested in a game
 
-Version 0.1.0 was tested against a fake client only. Still to check in a real
-game:
+The script has so far been tested against a fake client only. Still to check
+in a real game:
 
-- whether messages arrive at once or with the next host run;
+- whether the game's player list carries each player's account id, which the
+  script uses to tell who wrote a chat message;
+- whether **Load chat messages** marks conversations as read;
 - how long a message may be (the script splits after 1,500 coded characters);
 - whether the server keeps the coded block unchanged;
 - whether the server keeps the script's private marker note (type -517331).

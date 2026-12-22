@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         planets.nu Info Sender
 // @namespace    planets-info-sender
-// @version      0.1.1
+// @version      0.1.2
 // @description  Sends planet, starbase, ship, minefield and map marking data to other players as coded in-game messages, and takes received data over into notes, drawings and map markers.
 // @license      Apache-2.0
 // @match        https://planets.nu/*
@@ -16,10 +16,12 @@
  * block "#PIS1:...#" (base64url JSON with a CRC32), split into several
  * messages when it is long.
  *
- * Receiver: the script finds coded blocks in the player messages
+ * Receiver: the script finds coded blocks in the game chat (mcenter,
+ * nu.api.loadConversations / loadMessages) and in the turn messages
  * (vgap.mymessages) and lists them. Nothing is taken over until the player
  * accepts an item:
- *   - planet and starbase data: prepended to the planet's note
+ *   - planet and starbase data: prepended to the planet's note; a planet
+ *     the player does not know yet also becomes a map marker
  *   - map markings: added to a layer of the client's drawing tool
  *   - ships and minefields: stored as the script's own map markers in a
  *     private game note, drawn on the map, can be hidden
@@ -48,7 +50,7 @@
     const PICK_RADIUS_PX = 12; // how close a click must be to a drawing to offer it
     const BUTTON_LABEL = "Send Info";
     const BUTTON_ORDER = 50;
-    const COLORS = { ship: "#ffb347", minefield: "#ff6ad5" };
+    const COLORS = { ship: "#ffb347", minefield: "#ff6ad5", planet: "#7fdc8f", starbase: "#7fdc8f" };
 
     const BLOCK_RE = new RegExp("#" + BLOCK_TAG + ":([A-Za-z0-9]{6}):(\\d{1,3})/(\\d{1,3}):([A-Za-z0-9_-]+):([0-9a-f]{8})#", "g");
 
@@ -66,6 +68,9 @@
     let pickPoint = null;
     let swallowClickUntil = 0;
     let loadedGame = null;
+    let chatLoading = false;
+    // Chat messages with a coded block, by message id: { userid, body }.
+    const chatMessages = new Map();
 
     // ---------- game adapter ----------
     // The only place that touches the planets.nu client (vgap). All of it is
@@ -85,7 +90,6 @@
         ["vgap.planetAt / shipsAt / minefieldsAt", () => isFn(vgap.planetAt) && isFn(vgap.shipsAt) && isFn(vgap.minefieldsAt)],
         ["vgap.sendMessage / processSendMessage", () => isFn(vgap.sendMessage) && isFn(vgap.processSendMessage)],
         ["vgap.getNote / saveObjectNote / save", () => isFn(vgap.getNote) && isFn(vgap.saveObjectNote) && isFn(vgap.save)],
-        ["vgap.cleanUserInput", () => isFn(vgap.cleanUserInput)],
         ["vgap.map.draw / centerMap / checkForHit", () =>
             !!vgap.map && isFn(vgap.map.draw) && isFn(vgap.map.centerMap) && isFn(vgap.map.checkForHit)],
         ["vgap.map.screenX / screenY / mapX / mapY", () =>
@@ -205,14 +209,93 @@
             return vgap.map.drawingtool.overlays;
         },
 
-        clean(text) {
-            return String(vgap.cleanUserInput(String(text == null ? "" : text)));
+        // ----- messages -----
+        // planets.nu has two kinds of player messages: the turn messages
+        // (vgap.mymessages) and the game chat, conversations of the activity
+        // feed that the client's messaging sidebar shows (mcenter, nu.api).
+        // Messages sent with vgap.sendMessage arrive in the chat. Both are
+        // read; the chat is optional, so a missing part does not turn the
+        // script off.
+
+        // Player messages as { body, from, turn }. from is the sending player
+        // as the server stored it, 0 for own messages and unknown senders.
+        playerMessages() {
+            const list = [];
+            for (const m of Array.isArray(vgap.mymessages) ? vgap.mymessages : [])
+                if (m) list.push({ body: m.body, from: game.messagePartner(m), turn: Number(m.turn) || 0 });
+            for (const m of chatMessages.values())
+                list.push({ body: m.body, from: game.playerOfAccount(m.userid), turn: 0 });
+            return list;
         },
 
-        // ----- messages -----
+        // The player of this game with this account id; 0 for the own account.
+        playerOfAccount(accountId) {
+            if (!accountId) return 0;
+            const player = vgap.players.find((p) => p.accountid && String(p.accountid) === String(accountId));
+            return player && player.id !== vgap.player.id ? player.id : 0;
+        },
 
-        playerMessages() {
-            return Array.isArray(vgap.mymessages) ? vgap.mymessages : [];
+        chatAvailable() {
+            return typeof nu !== "undefined" && !!nu && !!nu.api && isFn(nu.api.loadConversations) && isFn(nu.api.loadMessages);
+        },
+
+        // Wraps the client's chat display once, so every chat message the
+        // client loads anyway (its inbox is polled every minute) is seen,
+        // without requests of its own.
+        watchChat(onData) {
+            if (typeof mcenter === "undefined" || !mcenter) return;
+            for (const name of ["showMessages", "processGameInbox"]) {
+                const original = mcenter[name];
+                if (!isFn(original) || original.infoSenderWrapped) continue;
+                const wrapped = function (data, ...rest) {
+                    try {
+                        onData(data);
+                    } catch (e) {
+                        console.warn("[" + PLUGIN_NAME + "] reading chat failed", e);
+                    }
+                    return original.call(this, data, ...rest);
+                };
+                wrapped.infoSenderWrapped = true;
+                mcenter[name] = wrapped;
+            }
+        },
+
+        // Loads every chat conversation of the game with the client's own
+        // requests. done() is called when all have answered or time is up.
+        loadChat(onData, done) {
+            const gameId = game.gameId();
+            let finished = false;
+            const finish = () => {
+                if (finished) return;
+                finished = true;
+                clearTimeout(timer);
+                done();
+            };
+            const timer = setTimeout(finish, SEND_TIMEOUT_MS);
+            nu.api.loadConversations("game" + gameId, 50, 1, (data) => {
+                onData(data);
+                const conversations = data && Array.isArray(data.conversations) ? data.conversations : [];
+                let open = conversations.length;
+                if (open === 0) return finish();
+                for (const c of conversations) {
+                    nu.api.loadMessages(c.conversationurl, gameId, (messages) => {
+                        onData(messages);
+                        if (--open === 0) finish();
+                    });
+                }
+            });
+        },
+
+        // The other player of a player message, as the server stored it: the
+        // client lists a message under a player when ownerid or target is
+        // that player (dash.showPlayerMessages). 0 if there is none.
+        messagePartner(message) {
+            if (!message) return 0;
+            const me = vgap.player.id;
+            const owner = Number(message.ownerid);
+            const target = Number(message.target);
+            const other = owner === me ? target : owner;
+            return other > 0 && other !== me ? other : 0;
         },
 
         // Sends one message and resolves when the server confirmed it. The
@@ -230,7 +313,9 @@
                 };
                 timer = setTimeout(() => {
                     restore();
-                    reject(new Error("planets.nu did not confirm the message."));
+                    const error = new Error("planets.nu did not confirm the message.");
+                    error.timeout = true;
+                    reject(error);
                 }, SEND_TIMEOUT_MS);
                 vgap.processSendMessage = function (result) {
                     restore();
@@ -256,11 +341,16 @@
             return vgap.getNote(planetId, PLANET_NOTE_TYPE);
         },
 
-        // Writes a planet's note the way the client's note editor does.
-        setPlanetNote(planet, body) {
-            const note = vgap.getNote(planet.id, PLANET_NOTE_TYPE);
-            note.body = game.clean(body);
+        // Writes a planet's note the way the client's note editor does. The
+        // body is not put through cleanUserInput again: that would turn
+        // entities such as &lt; in the player's own text into tags. A planet
+        // this player does not know yet (planet null) still gets its note:
+        // the client attaches it when the planet becomes known.
+        setPlanetNote(planetId, planet, body) {
+            const note = vgap.getNote(planetId, PLANET_NOTE_TYPE);
+            note.body = String(body);
             note.changed = 1;
+            if (!planet) return;
             planet.note = note.body || note.color ? note : null;
             if (isFn(vgap.setPlanetColors)) vgap.setPlanetColors(planet);
         },
@@ -357,9 +447,11 @@
     }
 
     // Which marker kinds are drawn (a display choice of this browser).
+    // Starbase markers go with the planet markers.
     function loadShown() {
         const shown = readJson("shown", {});
-        return { ship: shown.ship !== false, minefield: shown.minefield !== false };
+        const planet = shown.planet !== false;
+        return { ship: shown.ship !== false, minefield: shown.minefield !== false, planet, starbase: planet };
     }
 
     // ---------- values ----------
@@ -367,19 +459,26 @@
     // of the script only sees numbers in range and short plain texts.
 
     function int(value, min, max) {
+        if (value === null || value === undefined || value === "") return null; // Number(null) would be 0
         const n = Math.round(Number(value));
         if (!Number.isFinite(n)) return null;
         return Math.max(min, Math.min(max, n));
     }
 
+    // The client marks unknown values with a negative number; they become null ("?").
+    function known(n) {
+        return n === null || n < 0 ? null : n;
+    }
+
     function num(value) {
-        return int(value, -1, 1e9);
+        return known(int(value, -1, 1e9));
     }
 
     function text(value, max) {
         if (value === null || value === undefined) return "";
-        // No < or > at all: the client puts note texts through innerHTML (cleanUserInput).
-        return String(value).replace(/<[^>]*>/g, "").replace(/[<>]/g, "").replace(/[\u0000-\u001f\u007f]/g, " ")
+        // No < > or & at all: the client shows note texts as HTML, and an entity
+        // such as &lt; would turn into a tag there.
+        return String(value).replace(/<[^>]*>/g, "").replace(/[<>&]/g, "").replace(/[\u0000-\u001f\u007f]/g, " ")
             .trim().slice(0, max || MAX_TEXT);
     }
 
@@ -412,7 +511,8 @@
             turn: p.infoturn > 0 ? p.infoturn : turn,
             fc: p.friendlycode, temp: p.temp, clans: p.clans,
             natives: { race: p.nativeracename, gov: p.nativegovernmentname, clans: p.nativeclans },
-            surface: minerals(p, ""), ground: minerals(p, "ground"), density: minerals(p, "density"),
+            surface: minerals(p, ""), ground: minerals(p, p.groundneutronium < 0 && p.totalneutronium > 0 ? "total" : "ground"),
+            density: minerals(p, "density"),
             mc: p.megacredits, supplies: p.supplies, mines: p.mines, factories: p.factories, defense: p.defense,
         };
     }
@@ -502,14 +602,17 @@
                 return {
                     kind: "starbase", ...base, ...at, name: text(item.name, 50),
                     defense: num(item.defense), fighters: num(item.fighters), damage: num(item.damage),
-                    tech: { hull: int(tech.hull, 0, 10), engine: int(tech.engine, 0, 10), beam: int(tech.beam, 0, 10), torp: int(tech.torp, 0, 10) },
+                    tech: {
+                        hull: known(int(tech.hull, -1, 10)), engine: known(int(tech.engine, -1, 10)),
+                        beam: known(int(tech.beam, -1, 10)), torp: known(int(tech.torp, -1, 10)),
+                    },
                 };
             }
             case "ship":
                 if (!base.id || at.x === null || at.y === null) return null;
                 return {
                     kind: "ship", ...base, ...at, name: text(item.name, 50), hullId: int(item.hullId, 0, 10000), hull: text(item.hull, 50),
-                    heading: int(item.heading, -1, 360), warp: int(item.warp, -1, 10), mass: num(item.mass),
+                    heading: known(int(item.heading, -1, 360)), warp: known(int(item.warp, -1, 10)), mass: num(item.mass),
                 };
             case "minefield":
                 if (!base.id || at.x === null || at.y === null) return null;
@@ -578,7 +681,7 @@
             case "ship":
                 return [
                     "Owner " + game.playerLabel(item.owner) + ", " + (item.hull || "hull " + item.hullId) + (item.name ? ' "' + item.name + '"' : ""),
-                    "At " + item.x + ", " + item.y + ", heading " + (item.heading >= 0 ? item.heading + "°" : "?") +
+                    "At " + item.x + ", " + item.y + ", heading " + (item.heading !== null ? item.heading + "°" : "?") +
                         ", warp " + show(item.warp) + ", mass " + show(item.mass),
                 ];
             case "minefield":
@@ -715,12 +818,20 @@
     }
 
     // Received sendings, newest first: { id, from, turn, items, incomplete }.
-    // Own sent messages and other games' data are left out.
+    // The sender is the other player of the message as the server stored it,
+    // never only what the coded data claims. Parts are put together per
+    // sender, so nobody can add parts to another player's sending. Own sent
+    // messages and other games' data are left out.
     function receivedSendings() {
         const byId = {};
         for (const message of game.playerMessages()) {
+            const other = message.from;
+            if (!other) continue;
             for (const block of findBlocks(message.body)) {
-                const entry = byId[block.id] || (byId[block.id] = { id: block.id, total: block.total, parts: {}, msgTurn: message.turn || 0 });
+                const key = other + ":" + block.id;
+                const entry = byId[key] || (byId[key] = {
+                    id: key, other, total: block.total, parts: {}, msgTurn: message.turn || 0,
+                });
                 if (block.total === entry.total) entry.parts[block.part] = block.data;
             }
         }
@@ -728,7 +839,7 @@
         for (const entry of Object.values(byId)) {
             const have = Object.keys(entry.parts).length;
             if (have < entry.total) {
-                result.push({ id: entry.id, incomplete: have + " of " + entry.total + " parts", turn: entry.msgTurn, from: 0, items: [] });
+                result.push({ id: entry.id, incomplete: have + " of " + entry.total + " parts", turn: entry.msgTurn, from: entry.other, items: [] });
                 continue;
             }
             let payload = null;
@@ -740,13 +851,51 @@
                 continue;
             }
             if (!payload || payload.v !== FORMAT_VERSION || !Array.isArray(payload.items)) continue;
+            // A sending that claims another sender than the message's is forged.
             const from = int(payload.from, 0, 100);
-            if (from === game.playerId()) continue;
+            if (from !== entry.other) continue;
             if (payload.game && game.gameId() && String(payload.game) !== String(game.gameId())) continue;
             const items = payload.items.slice(0, MAX_ITEMS).map(sanitizeItem);
             result.push({ id: entry.id, from, turn: int(payload.turn, 0, 10000) || entry.msgTurn, items });
         }
         return result.sort((a, b) => b.turn - a.turn);
+    }
+
+    // Keeps the chat messages of a client answer (conversation list or
+    // conversation) that carry a coded block.
+    function collectChat(data) {
+        if (!data || typeof data !== "object") return;
+        const found = [];
+        if (Array.isArray(data.messages)) found.push(...data.messages);
+        if (Array.isArray(data.conversations))
+            for (const c of data.conversations) if (c) found.push(c.firstmessage, c.lastmessage);
+        let added = false;
+        for (const m of found) {
+            if (!m || typeof m.body !== "string" || m.body.indexOf("#" + BLOCK_TAG + ":") < 0) continue;
+            const id = String(m.ausermessageid || m.id || m.body);
+            if (chatMessages.has(id)) continue;
+            chatMessages.set(id, { userid: m.userid, body: m.body });
+            added = true;
+        }
+        if (added) render();
+    }
+
+    function loadChat() {
+        if (chatLoading || !game.chatAvailable()) return;
+        chatLoading = true;
+        status = "Loading the game chat…";
+        render();
+        try {
+            game.loadChat(collectChat, () => {
+                chatLoading = false;
+                status = "";
+                render();
+            });
+        } catch (e) {
+            chatLoading = false;
+            status = "The game chat could not be loaded.";
+            render();
+        }
     }
 
     function openCount() {
@@ -764,13 +913,18 @@
         return "[" + (item.kind === "starbase" ? "Starbase" : "Planet") + " info T" + item.turn + " from " + game.playerLabel(from) + "]";
     }
 
-    // Planet and starbase data go to the start of the planet's note.
+    // Planet and starbase data go to the start of the planet's note. In games
+    // where not every player knows every planet, a planet the receiver does
+    // not know yet also becomes a map marker, so the data can be seen now.
     function acceptIntoNote(item, from) {
         const planet = game.planet(item.id);
-        if (!planet) throw new Error("Planet " + item.id + " is not known in this game.");
+        if (planet && (planet.x !== item.x || planet.y !== item.y))
+            throw new Error("Planet " + item.id + " is not at " + item.x + ", " + item.y + " in this game.");
         const block = [noteHeader(item, from), ...itemDetails(item)].join("\n");
         const old = game.planetNote(item.id).body || "";
-        game.setPlanetNote(planet, old ? block + "\n\n" + old : block);
+        if (!old.includes(block)) // already taken over, e.g. on another computer
+            game.setPlanetNote(item.id, planet, old ? block + "\n\n" + old : block);
+        if (!planet) acceptMarker(item, from);
     }
 
     // Map markings go to a drawing tool layer named after the sender.
@@ -791,7 +945,7 @@
         game.saveObjectNote(DRAWING_NOTE, layers);
     }
 
-    // ----- markers (ships, minefields) -----
+    // ----- markers (ships, minefields, planets not known yet) -----
 
     // The map is redrawn often; the note is only parsed again when it changed.
     let markerCache = { body: null, markers: [] };
@@ -808,7 +962,7 @@
             const list = stored && Array.isArray(stored.markers) ? stored.markers : [];
             const markers = list.map((m) => {
                 const item = sanitizeItem(m);
-                return item && (item.kind === "ship" || item.kind === "minefield") ? { ...item, from: int(m.from, 0, 100) } : null;
+                return item && item.kind !== "marking" ? { ...item, from: int(m.from, 0, 100) } : null;
             }).filter(Boolean);
             markerCache = { body, markers };
         }
@@ -820,7 +974,7 @@
         game.saveObjectNote(MARKER_NOTE, { v: FORMAT_VERSION, markers: markers.slice(-MAX_MARKERS) });
     }
 
-    // One marker per ship / minefield id; newer information replaces older.
+    // One marker per kind and id; newer information replaces older.
     function acceptMarker(item, from) {
         const markers = loadMarkers();
         const old = markers.findIndex((m) => m.kind === item.kind && m.id === item.id);
@@ -841,9 +995,10 @@
 
     function acceptItems(sending, indexes) {
         const errors = [];
+        const handled = loadHandled()[sending.id];
         for (const i of indexes) {
             const item = sending.items[i];
-            if (!item) continue;
+            if (!item || (handled && handled.accepted.includes(i))) continue;
             try {
                 acceptItem(item, sending.from);
                 markHandled(sending.id, { accepted: i });
@@ -889,7 +1044,7 @@
                 ctx.lineTo(p.x - 5, p.y);
                 ctx.closePath();
                 ctx.stroke();
-                if (m.warp > 0 && m.heading >= 0) {
+                if (m.warp > 0 && m.heading !== null) {
                     // the distance a ship at this warp covers in one turn
                     const len = m.warp * m.warp * zoom;
                     const rad = (m.heading * Math.PI) / 180;
@@ -900,6 +1055,16 @@
                     ctx.stroke();
                 }
                 ctx.fillText("#" + m.id + " " + (m.hull || "") + " T" + m.turn, p.x + 8, p.y);
+            } else if (m.kind === "planet") {
+                ctx.setLineDash([2, 2]);
+                ctx.beginPath();
+                ctx.arc(p.x, p.y, 6, 0, Math.PI * 2, false);
+                ctx.stroke();
+                ctx.fillText("P" + m.id + " " + (m.name || "") + " T" + m.turn, p.x + 9, p.y);
+            } else if (m.kind === "starbase") {
+                ctx.setLineDash([]);
+                ctx.strokeRect(p.x - 9, p.y - 9, 18, 18);
+                ctx.fillText("SB T" + m.turn, p.x + 9, p.y + 12);
             } else {
                 ctx.setLineDash([5, 4]);
                 ctx.beginPath();
@@ -1007,11 +1172,13 @@
         status = "Sending…";
         render();
         const bodies = encodeMessages(selection);
+        let sent = 0;
         try {
             for (let i = 0; i < bodies.length; i++) {
                 status = "Sending message " + (i + 1) + " of " + bodies.length + "…";
                 render();
                 await game.sendMessage(to, bodies[i]);
+                sent++;
             }
             status = "Sent " + bodies.length + " message" + (bodies.length === 1 ? "" : "s") + " to " +
                 to.map(game.playerLabel).join(", ") + ".";
@@ -1019,6 +1186,8 @@
             candidates = [];
         } catch (e) {
             status = "Not sent: " + e.message;
+            if (e.timeout) status += " It may still arrive: check your sent messages before you send again.";
+            if (sent > 0) status += " " + sent + " of " + bodies.length + " messages were sent; the recipients see the sending as incomplete.";
         }
         sending = false;
         confirming = false;
@@ -1084,8 +1253,13 @@
     function renderReceived() {
         const sendings = receivedSendings();
         const handled = loadHandled();
-        if (sendings.length === 0) return "<div class='is-hint'>No Info Sender messages received.</div>";
-        let html = "";
+        let html = game.chatAvailable()
+            ? "<div class='is-row'><button data-action='load-chat'" + (chatLoading ? " disabled" : "") + ">Load chat messages</button>" +
+                "<span class='is-hint'>Reads every chat conversation of this game.</span></div>"
+            : "";
+        if (sendings.length === 0)
+            return html + "<div class='is-hint'>No Info Sender messages received.</div>" +
+                (status ? "<div class='is-status'>" + escapeHtml(status) + "</div>" : "");
         for (const s of sendings) {
             const h = handled[s.id] || { accepted: [], dismissed: false };
             if (h.dismissed) continue;
@@ -1112,7 +1286,9 @@
         const hidden = sendings.filter((s) => handled[s.id] && handled[s.id].dismissed).length;
         if (hidden > 0) html += "<div class='is-row'><button data-action='unhide'>Show " + hidden + " hidden</button></div>";
         if (status) html += "<div class='is-status'>" + escapeHtml(status) + "</div>";
-        return html || "<div class='is-hint'>All received messages are hidden.</div>";
+        if (!sendings.some((s) => !(handled[s.id] && handled[s.id].dismissed)))
+            html += "<div class='is-hint'>All received messages are hidden.</div>";
+        return html;
     }
 
     function renderMarkers() {
@@ -1120,8 +1296,9 @@
         const shown = loadShown();
         let html = "<div class='is-row'>" +
             "<label><input type='checkbox' data-shown='ship'" + (shown.ship ? " checked" : "") + "> Ship markers</label>" +
-            "<label><input type='checkbox' data-shown='minefield'" + (shown.minefield ? " checked" : "") + "> Minefield markers</label></div>";
-        if (markers.length === 0) return html + "<div class='is-hint'>No markers yet. Accept received ships or minefields to add them.</div>";
+            "<label><input type='checkbox' data-shown='minefield'" + (shown.minefield ? " checked" : "") + "> Minefield markers</label>" +
+            "<label><input type='checkbox' data-shown='planet'" + (shown.planet ? " checked" : "") + "> Planet markers</label></div>";
+        if (markers.length === 0) return html + "<div class='is-hint'>No markers yet. Accept received ships, minefields or planets you do not know yet to add them.</div>";
         markers.sort((a, b) => b.turn - a.turn);
         html += markers.map((m) => itemHtml(m,
             "<button data-action='marker-goto' data-kind='" + m.kind + "' data-id='" + m.id + "'>Go to</button>" +
@@ -1169,7 +1346,12 @@
 
     function onPanelClick(e) {
         const button = e.target.closest && e.target.closest("button");
-        if (!button || !compatible || !game.ready()) return;
+        if (!button) return;
+        if (button.getAttribute("data-action") === "close") {
+            closePanel();
+            return;
+        }
+        if (!compatible || !game.ready()) return;
         const tabName = button.getAttribute("data-tab");
         if (tabName) {
             tab = tabName;
@@ -1182,9 +1364,6 @@
         const index = parseInt(button.getAttribute("data-index"), 10);
         try {
             switch (action) {
-                case "close":
-                    closePanel();
-                    return;
                 case "pick":
                     pick = pick === "off" ? "armed" : "off";
                     break;
@@ -1235,6 +1414,9 @@
                     status = errors.length ? "Not taken over: " + errors.join("; ") : "";
                     break;
                 }
+                case "load-chat":
+                    loadChat();
+                    return;
                 case "dismiss":
                     markHandled(button.getAttribute("data-sending"), { dismissed: true });
                     break;
@@ -1462,8 +1644,10 @@
             toggle.style.display = "block";
             checkCompatibility();
             const gameId = game.gameId();
+            game.watchChat(collectChat);
             if (gameId !== loadedGame) {
                 loadedGame = gameId;
+                chatMessages.clear();
                 selection = [];
                 candidates = [];
                 recipients = new Set();
